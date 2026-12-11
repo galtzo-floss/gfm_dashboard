@@ -10,6 +10,7 @@ bin/setup-floss-env --update ~/src/my   # also fast-forward existing clones
 bin/setup-floss-env --dry-run ~/src/my  # preview
 ```
 
+After cloning, it runs each org's `.github/bin/sync-family-root` to materialize family-root tooling.
 Repos come from each org's `.github/.kettle/family.yml` (`members.roots`), plus each org's `.github` repo.
 Monorepos (e.g. `structuredmerge/structuredmerge-ruby`) are cloned whole; their gems live under `gems/`.
 Local path variances go in `LOCAL_PATHS` (e.g. `structuredmerge/structuredmerge-ruby` → `structuredmerge/ruby`).

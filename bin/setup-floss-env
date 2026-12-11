@@ -105,6 +105,25 @@ all.each do |slug, status, msg|
   line += "  (#{msg})" if %i[fail dry].include?(status)
   puts line
 end
+
+# Materialize each family root's tooling from its org .github repo.
+sync_failed = false
+ORGS.each do |org|
+  script = File.join(target, LOCAL_PATHS.fetch("#{org}/.github", "#{org}/.github"), "bin", "sync-family-root")
+  if !File.file?(script)
+    warn "!! #{org}: missing #{script}" unless opts[:dry_run]
+  elsif opts[:dry_run]
+    puts "dry      sync-family-root #{org}"
+  else
+    out, st = Open3.capture2e("bash", script)
+    puts format("%-8s sync-family-root %s", st.success? ? "synced" : "fail", org)
+    unless st.success?
+      sync_failed = true
+      puts out.gsub(/^/, "    ")
+    end
+  end
+end
+
 counts = all.group_by { |_, s| s }.transform_values(&:size)
 puts "\n#{all.size} repos -> #{target}: #{counts.map { |k, v| "#{k}=#{v}" }.join(", ")}"
-exit(counts[:fail].to_i.zero? ? 0 : 1)
+exit((counts[:fail].to_i.zero? && !sync_failed) ? 0 : 1)
