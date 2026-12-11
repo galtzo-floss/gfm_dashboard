@@ -1,0 +1,110 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+# Clone the FLOSS project space into TARGET/<org>/<repo>.
+#
+# For each org, reads <org>/.github/.kettle/family.yml and clones:
+#   - the org's .github repo
+#   - every repo listed in members.roots
+# Monorepos (which carry their own .github and nest gems under gems/) are
+# cloned as a single repo.
+#
+# Usage: bin/setup-floss-env [options] TARGET
+#   --https        clone over HTTPS instead of SSH
+#   --update       `git pull --ff-only` repos that already exist
+#   --jobs N       parallel clones (default 8)
+#   --dry-run      print what would happen
+#
+# Requires: git, gh (authenticated) for reading family.yml.
+
+require "optparse"
+require "yaml"
+require "open3"
+require "fileutils"
+
+ORGS = %w[
+  appraisal-rb
+  galtzo-floss
+  kettle-dev
+  rubocop-lts
+  ruby-oauth
+  ruby-openid
+].freeze
+
+MONOREPOS = %w[
+  structuredmerge/structuredmerge-ruby
+].freeze
+
+# Local checkouts that vary from the default TARGET/<org>/<repo> layout.
+# GitHub slug => path relative to TARGET.
+LOCAL_PATHS = {
+  "structuredmerge/structuredmerge-ruby" => "structuredmerge/ruby"
+}.freeze
+
+opts = {https: false, update: false, jobs: 8, dry_run: false}
+parser = OptionParser.new do |o|
+  o.banner = "Usage: #{File.basename($0)} [options] TARGET"
+  o.on("--https", "Clone over HTTPS instead of SSH") { opts[:https] = true }
+  o.on("--update", "git pull --ff-only existing clones") { opts[:update] = true }
+  o.on("--jobs N", Integer, "Parallel clones (default 8)") { |n| opts[:jobs] = n }
+  o.on("--dry-run", "Print actions only") { opts[:dry_run] = true }
+end
+parser.parse!
+target = ARGV.shift or abort(parser.help)
+target = File.expand_path(target)
+
+def family_roots(org)
+  out, err, st = Open3.capture3(
+    "gh", "api", "repos/#{org}/.github/contents/.kettle/family.yml",
+    "-H", "Accept: application/vnd.github.raw"
+  )
+  unless st.success?
+    warn "!! #{org}: cannot read family.yml (#{err.strip})"
+    return []
+  end
+  Array(YAML.safe_load(out).dig("members", "roots"))
+end
+
+repos = ORGS.flat_map { |org| ["#{org}/.github"] + family_roots(org).map { |r| "#{org}/#{r}" } }
+repos.concat(MONOREPOS)
+repos.uniq!
+
+url = ->(slug) { opts[:https] ? "https://github.com/#{slug}.git" : "git@github.com:#{slug}.git" }
+results = Queue.new
+queue = Queue.new
+repos.each { |r| queue << r }
+
+workers = Array.new([opts[:jobs], 1].max) do
+  Thread.new do
+    while (slug = (queue.pop(true) rescue nil))
+      dir = File.join(target, LOCAL_PATHS.fetch(slug, slug))
+      cmd =
+        if File.directory?(File.join(dir, ".git"))
+          opts[:update] ? ["git", "-C", dir, "pull", "--ff-only", "-q"] : nil
+        else
+          ["git", "clone", "-q", url.(slug), dir]
+        end
+      if cmd.nil?
+        results << [slug, :skip, "exists"]
+      elsif opts[:dry_run]
+        results << [slug, :dry, cmd.join(" ")]
+      else
+        FileUtils.mkdir_p(File.dirname(dir))
+        _, err, st = Open3.capture3(*cmd)
+        results << [slug, st.success? ? (cmd[1] == "clone" ? :cloned : :updated) : :fail, err.strip]
+      end
+    end
+  end
+end
+workers.each(&:join)
+
+all = Array.new(results.size) { results.pop }.sort
+all.each do |slug, status, msg|
+  line = format("%-8s %s", status, slug)
+  line += " -> #{LOCAL_PATHS[slug]}" if LOCAL_PATHS.key?(slug)
+  line += "  (#{msg})" if %i[fail dry].include?(status)
+  puts line
+end
+counts = all.group_by { |_, s| s }.transform_values(&:size)
+puts "\n#{all.size} repos -> #{target}: #{counts.map { |k, v| "#{k}=#{v}" }.join(", ")}"
+exit(counts[:fail].to_i.zero? ? 0 : 1)
